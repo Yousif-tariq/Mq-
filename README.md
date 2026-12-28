@@ -28,15 +28,10 @@
 
 ## طريقة التثبيت 2: بأمر واحد عن بُعد من GitHub (لـ 100+ بوابة)
 
-1. عدّل اسم حسابك في السطر `26` داخل `install.ps1`:
-   ```powershell
-   $DefaultRepoRawBase = 'https://raw.githubusercontent.com/YOUR_USERNAME/Frist-mawqfi/main'
-   ```
-2. ارفع المشروع إلى GitHub.
-3. على كل بوابة، افتح **PowerShell كمسؤول (Run as Administrator)** والصق هذا الأمر الواحد فقط:
-   ```powershell
-   $env:MAWQFI_PIN="4829"; irm https://raw.githubusercontent.com/YOUR_USERNAME/Frist-mawqfi/main/install.ps1 | iex
-   ```
+على كل بوابة، افتح **PowerShell كمسؤول (Run as Administrator)** والصق هذا الأمر الواحد فقط (استبدل `4829` برمزك السري):
+```powershell
+$env:MAWQFI_PIN="4829"; irm https://raw.githubusercontent.com/Yousif-tariq/Mq-/main/install.ps1 | iex
+```
 
 ---
 

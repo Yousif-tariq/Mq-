@@ -8,7 +8,7 @@
 
 .EXAMPLE
     # Remote 1-command install from GitHub (Unattended for 100+ gates):
-    $env:MAWQFI_PIN="4829"; irm https://raw.githubusercontent.com/YOUR_USERNAME/Frist-mawqfi/main/install.ps1 | iex
+    $env:MAWQFI_PIN="4829"; irm https://raw.githubusercontent.com/Yousif-tariq/Mq-/main/install.ps1 | iex
 
 .EXAMPLE
     # Local install from folder:
@@ -25,7 +25,7 @@ $ErrorActionPreference = 'Stop'
 # ==============================================================================
 # CHANGE THIS AFTER UPLOADING TO YOUR GITHUB REPOSITORY:
 # ==============================================================================
-$DefaultRepoRawBase = 'https://raw.githubusercontent.com/YOUR_USERNAME/Frist-mawqfi/main'
+$DefaultRepoRawBase = 'https://raw.githubusercontent.com/Yousif-tariq/Mq-/main'
 
 if (-not $RepoRawBase) {
     $RepoRawBase = $DefaultRepoRawBase
