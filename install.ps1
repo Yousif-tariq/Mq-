@@ -21,6 +21,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
 
 # ==============================================================================
 # CHANGE THIS AFTER UPLOADING TO YOUR GITHUB REPOSITORY:
@@ -73,7 +74,7 @@ try {
 $existingUnlock = Join-Path $InstallDir 'scripts\unlock.ps1'
 if (Test-Path $existingUnlock) {
     Write-Host '[INFO] Stopping existing MAWQFI Display...' -ForegroundColor Yellow
-    & $existingUnlock -Force | Out-Null
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $existingUnlock -Force | Out-Null
 }
 Get-Process -Name 'MawqfiDisplay' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
@@ -125,7 +126,9 @@ if ($localPrebuiltExe -and (Test-Path $localPrebuiltExe)) {
     Copy-Item -Path $localPrebuiltExe -Destination $exeOut -Force
 } else {
     Write-Host '[INFO] Compiling native MawqfiDisplay.exe (zero-browser WPF)...' -ForegroundColor Cyan
-    & (Join-Path $ScriptsDir 'build-app.ps1') -SourcePath $sourceCs -OutputPath $exeOut
+    $buildScript = Join-Path $ScriptsDir 'build-app.ps1'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $buildScript -SourcePath $sourceCs -OutputPath $exeOut
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to compile MawqfiDisplay.exe' }
 }
 $sizeKb = [math]::Round((Get-Item $exeOut).Length / 1KB, 1)
 Write-Host "[OK] Ready: MawqfiDisplay.exe ($sizeKb KB)." -ForegroundColor Green

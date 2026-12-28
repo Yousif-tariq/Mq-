@@ -26,7 +26,7 @@ if (-not $cfg.RepoRawBase) {
 $base = $cfg.RepoRawBase.TrimEnd('/')
 
 Write-Host '[INFO] Unlocking kiosk before update...' -ForegroundColor Cyan
-& (Join-Path $InstallDir 'scripts\unlock.ps1') -Force
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir 'scripts\unlock.ps1') -Force
 
 $files = @(
     'src/MawqfiDisplay.cs',
@@ -47,9 +47,10 @@ foreach ($rel in $files) {
 }
 
 Write-Host '[INFO] Recompiling native MawqfiDisplay.exe...' -ForegroundColor Cyan
-& (Join-Path $InstallDir 'scripts\build-app.ps1') `
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir 'scripts\build-app.ps1') `
     -SourcePath (Join-Path $InstallDir 'src\MawqfiDisplay.cs') `
     -OutputPath (Join-Path $InstallDir 'MawqfiDisplay.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Failed to recompile MawqfiDisplay.exe' }
 
 Write-Host '[OK] Update complete. Re-locking display...' -ForegroundColor Green
-& (Join-Path $InstallDir 'scripts\lock.ps1')
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir 'scripts\lock.ps1')

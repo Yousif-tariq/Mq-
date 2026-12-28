@@ -19,7 +19,7 @@ $TaskName   = 'MawqfiGateDisplay'
 Write-Host '[1/4] Stopping MAWQFI Kiosk...' -ForegroundColor Cyan
 $unlockScript = Join-Path $InstallDir 'scripts\unlock.ps1'
 if (Test-Path $unlockScript) {
-    & $unlockScript -Force
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $unlockScript -Force
 }
 Get-Process -Name 'MawqfiDisplay' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
