@@ -133,6 +133,18 @@ if ($localPrebuiltExe -and (Test-Path $localPrebuiltExe)) {
 $sizeKb = [math]::Round((Get-Item $exeOut).Length / 1KB, 1)
 Write-Host "[OK] Ready: MawqfiDisplay.exe ($sizeKb KB)." -ForegroundColor Green
 
+# 6b. Pre-compile to native image via built-in NGEN (much faster cold boot on weak HDD/eMMC)
+try {
+    $ngen = @(
+        "$env:windir\Microsoft.NET\Framework64\v4.0.30319\ngen.exe",
+        "$env:windir\Microsoft.NET\Framework\v4.0.30319\ngen.exe"
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($ngen) {
+        Write-Host '[INFO] Optimizing startup speed (NGEN native image)...' -ForegroundColor Cyan
+        & $ngen install $exeOut /nologo /silent 2>$null | Out-Null
+    }
+} catch {}
+
 # 7. Save config.json (only SHA-256 hash of PIN is stored, never plain text)
 $config = @{
     PinHash     = $PinHash
@@ -166,12 +178,19 @@ try {
     Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ScreenSaveActive' -Value '0' -ErrorAction SilentlyContinue
 } catch {}
 
-# 10. Register TRIPLE-LAYER persistent auto-start (100% guaranteed on every Windows 10/11 reboot)
+# 10. Register TRIPLE-LAYER persistent auto-start (fast boot, 100% guaranteed on Windows 10/11)
 #     All 3 launch native MawqfiDisplay.exe --watchdog (zero PowerShell at boot, single-instance Mutex)
-Write-Host '[INFO] Registering triple-layer persistent auto-start...' -ForegroundColor Cyan
+Write-Host '[INFO] Registering fast triple-layer persistent auto-start...' -ForegroundColor Cyan
 $watchdogArgs = "--watchdog --dir `"$InstallDir`""
 
-# Layer A: Windows Scheduled Task (AtLogOn for interactive user, Highest privileges, instant launch)
+# Remove Windows 10 artificial startup delay for Run/Startup apps
+try {
+    $serPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize'
+    if (-not (Test-Path $serPath)) { New-Item -Path $serPath -Force | Out-Null }
+    Set-ItemProperty -Path $serPath -Name 'StartupDelayInMSec' -Type DWord -Value 0 -Force
+} catch {}
+
+# Layer A: Windows Scheduled Task (AtLogOn, Highest privileges, Priority 4 = Normal instead of slow default 7)
 $action = New-ScheduledTaskAction -Execute $exeOut -Argument $watchdogArgs
 $trigger = New-ScheduledTaskTrigger -AtLogOn
 $principal = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Users' -RunLevel Highest
@@ -183,6 +202,7 @@ $settings = New-ScheduledTaskSettingsSet `
     -RestartCount 999 `
     -RestartInterval (New-TimeSpan -Minutes 1) `
     -MultipleInstances IgnoreNew
+$settings.Priority = 4
 
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
