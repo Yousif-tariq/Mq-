@@ -2,9 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -15,39 +13,185 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace MawqfiDisplay
 {
     public class App : Application
     {
+        private const string DefaultInstallDir = @"C:\MawqfiDisplay";
+        private const string RunValueName = "MawqfiGateDisplay";
+
         [STAThread]
         public static void Main(string[] args)
         {
-            string installDir = @"C:\MawqfiDisplay";
-            string overridePinHash = "";
+            string installDir = DefaultInstallDir;
             bool watchdogMode = false;
+            bool hasDirArg = false;
+            bool uninstallMode = false;
 
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--dir" && i + 1 < args.Length)
+                {
                     installDir = args[++i];
-                else if (args[i] == "--pin-hash" && i + 1 < args.Length)
-                    overridePinHash = args[++i];
+                    hasDirArg = true;
+                }
                 else if (args[i] == "--watchdog")
                     watchdogMode = true;
+                else if (args[i] == "--uninstall")
+                    uninstallMode = true;
+            }
+
+            if (uninstallMode)
+            {
+                SelfUninstall();
+                return;
+            }
+
+            // Double-click offline mode (launched with no arguments):
+            // Automatically installs itself to C:\MawqfiDisplay, enables auto-start on reboot,
+            // and launches in Watchdog fullscreen mode immediately! Zero internet, zero scripts.
+            if (!watchdogMode && !hasDirArg)
+            {
+                SelfInstallAndLaunch();
+                return;
             }
 
             if (watchdogMode)
             {
-                RunWatchdog(installDir, overridePinHash);
+                RunWatchdog(installDir);
                 return;
             }
 
             var app = new App();
-            app.Run(new KioskWindow(installDir, overridePinHash));
+            app.Run(new KioskWindow(installDir));
         }
 
-        private static void RunWatchdog(string installDir, string overridePinHash)
+        private static void SelfInstallAndLaunch()
+        {
+            string targetDir = DefaultInstallDir;
+            string targetExe = System.IO.Path.Combine(targetDir, "MawqfiDisplay.exe");
+            string currentExe = Process.GetCurrentProcess().MainModule.FileName;
+
+            try
+            {
+                if (!Directory.Exists(targetDir))
+                    Directory.CreateDirectory(targetDir);
+
+                if (!string.Equals(currentExe, targetExe, StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        foreach (var p in Process.GetProcessesByName("MawqfiDisplay"))
+                        {
+                            if (p.Id != Process.GetCurrentProcess().Id)
+                            {
+                                try { p.Kill(); } catch { }
+                            }
+                        }
+                        Thread.Sleep(250);
+                    }
+                    catch { }
+
+                    File.Copy(currentExe, targetExe, true);
+                }
+            }
+            catch
+            {
+                // Fallback: if C:\MawqfiDisplay cannot be written, run from current folder
+                targetDir = System.IO.Path.GetDirectoryName(currentExe);
+                targetExe = currentExe;
+            }
+
+            string runCmd = "\"" + targetExe + "\" --watchdog --dir \"" + targetDir + "\"";
+
+            // Register auto-start for current user (works without Admin UAC)
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (key != null) key.SetValue(RunValueName, runCmd, RegistryValueKind.String);
+                }
+            }
+            catch { }
+
+            // Also register machine-wide if running as Admin
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (key != null) key.SetValue(RunValueName, runCmd, RegistryValueKind.String);
+                }
+            }
+            catch { }
+
+            // Remove Windows 10 artificial startup delay
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize"))
+                {
+                    if (key != null) key.SetValue("StartupDelayInMSec", 0, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+
+            // Launch installed copy in Watchdog fullscreen mode immediately
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = targetExe,
+                    Arguments = "--watchdog --dir \"" + targetDir + "\"",
+                    UseShellExecute = false
+                };
+                Process.Start(psi);
+            }
+            catch { }
+        }
+
+        private static void SelfUninstall()
+        {
+            try
+            {
+                string flag = System.IO.Path.Combine(DefaultInstallDir, "unlock.flag");
+                if (Directory.Exists(DefaultInstallDir))
+                    File.WriteAllText(flag, DateTime.UtcNow.ToString("o"), Encoding.UTF8);
+            }
+            catch { }
+
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (key != null) key.DeleteValue(RunValueName, false);
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (key != null) key.DeleteValue(RunValueName, false);
+                }
+            }
+            catch { }
+
+            try
+            {
+                foreach (var p in Process.GetProcessesByName("MawqfiDisplay"))
+                {
+                    if (p.Id != Process.GetCurrentProcess().Id)
+                    {
+                        try { p.Kill(); } catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void RunWatchdog(string installDir)
         {
             bool createdNew;
             using (var mutex = new Mutex(true, @"Global\MawqfiKioskWatchdog", out createdNew))
@@ -59,8 +203,6 @@ namespace MawqfiDisplay
 
                 string exePath = Process.GetCurrentProcess().MainModule.FileName;
                 string childArgs = "--dir \"" + installDir + "\"";
-                if (!string.IsNullOrEmpty(overridePinHash))
-                    childArgs += " --pin-hash \"" + overridePinHash + "\"";
 
                 while (!File.Exists(unlockFlag))
                 {
@@ -83,17 +225,30 @@ namespace MawqfiDisplay
                     if (File.Exists(unlockFlag)) break;
                     Thread.Sleep(250);
                 }
-
-                KioskWindow.RestoreTaskbarSafe();
             }
         }
     }
 
     public class KioskWindow : Window
     {
-        // Win32 APIs for Always-On-Top, Win+D immunity, Taskbar hiding, and Keep-Awake
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint SetThreadExecutionState(uint esFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
 
         [DllImport("user32.dll")]
         private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -101,83 +256,40 @@ namespace MawqfiDisplay
         [DllImport("user32.dll")]
         private static extern bool IsIconic(IntPtr hWnd);
 
-        [DllImport("user32.dll")]
-        private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
-
-        [DllImport("user32.dll")]
-        private static extern int GetSystemMetrics(int nIndex);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern uint SetThreadExecutionState(uint esFlags);
-
-        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        private const uint SWP_SHOWWINDOW = 0x0040;
-        private const int SW_HIDE = 0;
         private const int SW_SHOWMAXIMIZED = 3;
-        private const int SW_SHOW = 5;
-        private const int SM_CXSCREEN = 0;
-        private const int SM_CYSCREEN = 1;
-
+        private const uint IDLE_RETURN_MS = 10 * 60 * 1000; // 10 minutes
         private const uint ES_CONTINUOUS = 0x80000000;
         private const uint ES_SYSTEM_REQUIRED = 0x00000001;
         private const uint ES_DISPLAY_REQUIRED = 0x00000002;
 
         private readonly string _installDir;
         private readonly string _unlockFlagPath;
-        private readonly string _pinHash;
-        private readonly bool _hideTaskbar = true;
 
         private bool _allowExit = false;
         private IntPtr _hwnd = IntPtr.Zero;
 
-        private DispatcherTimer _guardTimer;
+        private DispatcherTimer _startupFrontTimer;
+        private DispatcherTimer _flagCheckTimer;
         private DispatcherTimer _tapResetTimer;
-        private DispatcherTimer _modalIdleTimer;
+        private int _startupTicks = 0;
         private int _tapCount = 0;
 
-        // UI Elements
         private Grid _rootGrid;
         private StackPanel _lockupPanel;
-        private Grid _unlockOverlay;
-        private Border _unlockCard;
-        private PasswordBox _pinBox;
-        private TextBlock _statusText;
 
-        public KioskWindow(string installDir, string overridePinHash)
+        public KioskWindow(string installDir)
         {
             _installDir = installDir;
             _unlockFlagPath = System.IO.Path.Combine(_installDir, "unlock.flag");
 
-            // Load PinHash & HideTaskbar from config.json if not overridden
-            string loadedHash = "";
-            string cfgPath = System.IO.Path.Combine(_installDir, "config.json");
-            if (File.Exists(cfgPath))
-            {
-                try
-                {
-                    string json = File.ReadAllText(cfgPath, Encoding.UTF8);
-                    var mHash = Regex.Match(json, "\"PinHash\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase);
-                    if (mHash.Success) loadedHash = mHash.Groups[1].Value.Trim().ToLowerInvariant();
-                    var mTaskbar = Regex.Match(json, "\"HideTaskbar\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
-                    if (mTaskbar.Success) _hideTaskbar = mTaskbar.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
-                }
-                catch { }
-            }
-
-            _pinHash = !string.IsNullOrEmpty(overridePinHash)
-                ? overridePinHash.Trim().ToLowerInvariant()
-                : loadedHash;
-
-            // Core Window Configuration (Zero browser overhead, instant startup)
+            // Borderless fullscreen window that covers the taskbar when active,
+            // while allowing smooth Alt+Tab switching to any other app to work normally.
             Title = "MAWQFI";
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
             WindowState = WindowState.Maximized;
             Topmost = true;
-            ShowInTaskbar = false;
+            ShowInTaskbar = true;
             Background = new SolidColorBrush(Color.FromRgb(0x28, 0x53, 0x5A));
             Cursor = Cursors.None;
 
@@ -185,10 +297,9 @@ namespace MawqfiDisplay
 
             Loaded += OnLoaded;
             Closing += OnClosing;
-            StateChanged += OnStateChanged;
-            Deactivated += OnDeactivated;
             SizeChanged += OnSizeChanged;
             PreviewKeyDown += OnPreviewKeyDown;
+            Deactivated += OnDeactivated;
         }
 
         private void BuildUI()
@@ -199,7 +310,6 @@ namespace MawqfiDisplay
                 ClipToBounds = true
             };
 
-            // Main responsive Viewbox (scales cleanly to any 7-inch landscape or portrait resolution)
             var mainViewbox = new Viewbox
             {
                 Stretch = Stretch.Uniform,
@@ -221,7 +331,7 @@ namespace MawqfiDisplay
                 RenderTransform = new ScaleTransform(0.96, 0.96)
             };
 
-            // 1. MAWQFI Vector Logo (exact SVG paths from mawqfi-logo.svg)
+            // 1. MAWQFI Vector Logo
             var logoViewbox = new Viewbox
             {
                 Height = 230,
@@ -239,7 +349,7 @@ namespace MawqfiDisplay
             logoViewbox.Child = CreateLogoCanvas();
             _lockupPanel.Children.Add(logoViewbox);
 
-            // 2. Brand Text Column (Arabic + Geometric Wordmark)
+            // 2. Brand Text Column
             var textPanel = new StackPanel
             {
                 Orientation = Orientation.Vertical,
@@ -274,11 +384,11 @@ namespace MawqfiDisplay
             mainViewbox.Child = _lockupPanel;
             _rootGrid.Children.Add(mainViewbox);
 
-            // 3. Invisible Secret Corner Touch/Click Zone (Top-Left: 5 taps in 3s)
+            // 3. Invisible Quick-Exit Corner Zone (Top-Left: 5 quick clicks/taps -> instant exit)
             var secretZone = new Border
             {
-                Width = 90,
-                Height = 90,
+                Width = 100,
+                Height = 100,
                 Background = Brushes.Transparent,
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Top
@@ -286,10 +396,6 @@ namespace MawqfiDisplay
             secretZone.MouseLeftButtonDown += OnSecretCornerTap;
             secretZone.TouchDown += OnSecretCornerTap;
             _rootGrid.Children.Add(secretZone);
-
-            // 4. Hidden Emergency Exit PIN Modal
-            BuildUnlockModal();
-            _rootGrid.Children.Add(_unlockOverlay);
 
             Content = _rootGrid;
         }
@@ -350,154 +456,6 @@ namespace MawqfiDisplay
             });
         }
 
-        private void BuildUnlockModal()
-        {
-            _unlockOverlay = new Grid
-            {
-                Background = new SolidColorBrush(Color.FromArgb(204, 12, 28, 31)),
-                Visibility = Visibility.Collapsed,
-                Cursor = Cursors.Arrow
-            };
-
-            _unlockCard = new Border
-            {
-                Width = 330,
-                Background = new SolidColorBrush(Color.FromRgb(0x1B, 0x3A, 0x40)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(50, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(16),
-                Padding = new Thickness(20, 18, 20, 18),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                FlowDirection = FlowDirection.RightToLeft,
-                Effect = new DropShadowEffect
-                {
-                    Color = Colors.Black,
-                    BlurRadius = 32,
-                    ShadowDepth = 10,
-                    Opacity = 0.5
-                }
-            };
-
-            var stack = new StackPanel { Orientation = Orientation.Vertical };
-
-            stack.Children.Add(new TextBlock
-            {
-                Text = "خروج الطوارئ — الإدارة",
-                FontSize = 18,
-                FontWeight = FontWeights.Bold,
-                Foreground = Brushes.White,
-                TextAlignment = TextAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 4)
-            });
-
-            stack.Children.Add(new TextBlock
-            {
-                Text = "أدخل الرمز السري للخروج من وضع العرض",
-                FontSize = 13,
-                Foreground = new SolidColorBrush(Color.FromArgb(190, 255, 255, 255)),
-                TextAlignment = TextAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 12)
-            });
-
-            _pinBox = new PasswordBox
-            {
-                MaxLength = 12,
-                FontSize = 22,
-                Padding = new Thickness(8, 6, 8, 6),
-                HorizontalContentAlignment = HorizontalAlignment.Center,
-                FlowDirection = FlowDirection.LeftToRight,
-                Background = new SolidColorBrush(Color.FromArgb(80, 0, 0, 0)),
-                Foreground = Brushes.White,
-                CaretBrush = Brushes.White,
-                BorderBrush = new SolidColorBrush(Color.FromArgb(80, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 0, 10)
-            };
-            stack.Children.Add(_pinBox);
-
-            // On-screen numeric keypad for 7-inch touchscreens
-            var keypad = new System.Windows.Controls.Primitives.UniformGrid
-            {
-                Columns = 3,
-                Rows = 4,
-                FlowDirection = FlowDirection.LeftToRight,
-                Margin = new Thickness(0, 0, 0, 10)
-            };
-
-            string[] keys = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "مسح", "0", "فتح" };
-            foreach (var k in keys)
-            {
-                string keyVal = k;
-                var btn = new Button
-                {
-                    Content = keyVal,
-                    FontSize = 16,
-                    FontWeight = FontWeights.Bold,
-                    Foreground = Brushes.White,
-                    Height = 42,
-                    Margin = new Thickness(3),
-                    BorderThickness = new Thickness(0),
-                    Cursor = Cursors.Hand
-                };
-
-                if (keyVal == "فتح")
-                    btn.Background = new SolidColorBrush(Color.FromRgb(0x50, 0xA8, 0x47));
-                else if (keyVal == "مسح")
-                    btn.Background = new SolidColorBrush(Color.FromArgb(120, 220, 38, 38));
-                else
-                    btn.Background = new SolidColorBrush(Color.FromArgb(35, 255, 255, 255));
-
-                btn.Click += (s, e) =>
-                {
-                    ResetModalIdleTimer();
-                    if (keyVal == "مسح")
-                    {
-                        _pinBox.Password = "";
-                        _statusText.Text = "";
-                    }
-                    else if (keyVal == "فتح")
-                    {
-                        VerifyPinAndExit();
-                    }
-                    else if (_pinBox.Password.Length < 12)
-                    {
-                        _pinBox.Password += keyVal;
-                    }
-                };
-                keypad.Children.Add(btn);
-            }
-            stack.Children.Add(keypad);
-
-            _statusText = new TextBlock
-            {
-                Text = "",
-                FontSize = 13,
-                Foreground = new SolidColorBrush(Color.FromRgb(0xFC, 0xA5, 0xA5)),
-                TextAlignment = TextAlignment.Center,
-                MinHeight = 20,
-                Margin = new Thickness(0, 0, 0, 6)
-            };
-            stack.Children.Add(_statusText);
-
-            var cancelBtn = new Button
-            {
-                Content = "إلغاء والعودة للعرض",
-                FontSize = 14,
-                Height = 36,
-                Background = Brushes.Transparent,
-                Foreground = new SolidColorBrush(Color.FromArgb(220, 255, 255, 255)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(65, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.Hand
-            };
-            cancelBtn.Click += (s, e) => CloseModal();
-            stack.Children.Add(cancelBtn);
-
-            _unlockCard.Child = stack;
-            _unlockOverlay.Children.Add(_unlockCard);
-        }
-
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
             _hwnd = new WindowInteropHelper(this).Handle;
@@ -505,9 +463,7 @@ namespace MawqfiDisplay
             // Keep display awake 24/7
             SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
 
-            if (_hideTaskbar) SetTaskbarVisible(false);
-
-            // Smooth entrance animation matching EntryDisplay.tsx
+            // Smooth entrance animation
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
             var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(500)) { EasingFunction = ease };
             var scale = new DoubleAnimation(0.96, 1.0, TimeSpan.FromMilliseconds(500)) { EasingFunction = ease };
@@ -516,52 +472,61 @@ namespace MawqfiDisplay
             st.BeginAnimation(ScaleTransform.ScaleXProperty, scale);
             st.BeginAnimation(ScaleTransform.ScaleYProperty, scale);
 
-            EnforceFullscreenTopmost();
+            // Stay on top briefly on startup (8 seconds) so startup apps open behind MAWQFI,
+            // then release Topmost so Alt+Tab works completely normally whenever you want to work.
+            Activate();
+            if (_hwnd != IntPtr.Zero) SetForegroundWindow(_hwnd);
 
-            // Lightweight 500ms guard timer (handles Win+D, startup apps, remote unlock.flag)
-            _guardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
-            _guardTimer.Tick += OnGuardTick;
-            _guardTimer.Start();
+            _startupFrontTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _startupFrontTimer.Tick += (s, ev) =>
+            {
+                _startupTicks++;
+                if (_startupTicks >= 8)
+                {
+                    Topmost = false;
+                    _startupFrontTimer.Stop();
+                }
+            };
+            _startupFrontTimer.Start();
+
+            // Lightweight check for remote mawqfi-exit flag + 10-minute idle auto-return to fullscreen
+            _flagCheckTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _flagCheckTimer.Tick += (s, ev) =>
+            {
+                if (File.Exists(_unlockFlagPath))
+                {
+                    ExitCleanly();
+                    return;
+                }
+
+                // If user Alt+Tabbed away and PC is idle (no mouse/keyboard) for 10 minutes,
+                // automatically bring MAWQFI back to fullscreen.
+                if (_hwnd != IntPtr.Zero && (GetForegroundWindow() != _hwnd || IsIconic(_hwnd)))
+                {
+                    if (GetSystemIdleMs() >= IDLE_RETURN_MS)
+                    {
+                        BringBackToFullscreen();
+                    }
+                }
+            };
+            _flagCheckTimer.Start();
 
             _tapResetTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
             _tapResetTimer.Tick += (s, ev) => { _tapCount = 0; _tapResetTimer.Stop(); };
-
-            _modalIdleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
-            _modalIdleTimer.Tick += (s, ev) => CloseModal();
-        }
-
-        private void OnGuardTick(object sender, EventArgs e)
-        {
-            // Remote admin unlock via mawqfi-exit
-            if (File.Exists(_unlockFlagPath))
-            {
-                ExitCleanly();
-                return;
-            }
-
-            if (_hideTaskbar) SetTaskbarVisible(false);
-            EnforceFullscreenTopmost();
-        }
-
-        private void OnStateChanged(object sender, EventArgs e)
-        {
-            if (!_allowExit && WindowState != WindowState.Maximized)
-            {
-                EnforceFullscreenTopmost();
-            }
         }
 
         private void OnDeactivated(object sender, EventArgs e)
         {
-            if (!_allowExit)
+            // If user immediately Alt+Tabs away even during the first 8s, let them work right away
+            if (!_allowExit && Topmost && _startupTicks >= 2)
             {
-                Dispatcher.BeginInvoke(new Action(EnforceFullscreenTopmost), DispatcherPriority.Background);
+                Topmost = false;
+                if (_startupFrontTimer != null) _startupFrontTimer.Stop();
             }
         }
 
         private void OnSizeChanged(object sender, SizeChangedEventArgs e)
         {
-            // Adapt to portrait 7-inch screens automatically
             if (_lockupPanel != null && ActualWidth > 0 && ActualHeight > 0)
             {
                 bool isPortrait = ActualHeight > ActualWidth * 1.2;
@@ -570,14 +535,86 @@ namespace MawqfiDisplay
                 {
                     var logo = _lockupPanel.Children[0] as FrameworkElement;
                     if (logo != null)
-                    {
                         logo.Margin = isPortrait ? new Thickness(0, 0, 0, 28) : new Thickness(0, 0, 44, 0);
-                    }
                 }
             }
         }
 
-        private void EnforceFullscreenTopmost()
+        // Easy Instant Exit 1: 5 quick clicks/taps in top-left corner
+        private void OnSecretCornerTap(object sender, RoutedEventArgs e)
+        {
+            _tapCount++;
+            _tapResetTimer.Stop();
+            if (_tapCount >= 5)
+            {
+                _tapCount = 0;
+                TriggerUnlockAndExit();
+            }
+            else
+            {
+                _tapResetTimer.Start();
+            }
+        }
+
+        // Easy Instant Exit 2: Ctrl + Shift + Q  OR  Ctrl + Shift + Alt + X
+        private void OnPreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            var mods = Keyboard.Modifiers;
+            Key key = (e.Key == Key.System) ? e.SystemKey : e.Key;
+
+            bool isCtrlShiftQ = (mods & ModifierKeys.Control) != 0 &&
+                                (mods & ModifierKeys.Shift) != 0 &&
+                                key == Key.Q;
+
+            bool isCtrlShiftAltX = (mods & ModifierKeys.Control) != 0 &&
+                                   (mods & ModifierKeys.Shift) != 0 &&
+                                   (mods & ModifierKeys.Alt) != 0 &&
+                                   (key == Key.X || key == Key.M);
+
+            if (isCtrlShiftQ || isCtrlShiftAltX)
+            {
+                e.Handled = true;
+                TriggerUnlockAndExit();
+                return;
+            }
+
+            // Block Alt+F4 so normal users cannot accidentally close the display
+            if ((mods & ModifierKeys.Alt) != 0 && key == Key.F4)
+            {
+                e.Handled = true;
+            }
+        }
+
+        private void TriggerUnlockAndExit()
+        {
+            try
+            {
+                if (Directory.Exists(_installDir))
+                    File.WriteAllText(_unlockFlagPath, DateTime.UtcNow.ToString("o"), Encoding.UTF8);
+            }
+            catch { }
+            ExitCleanly();
+        }
+
+        private void ExitCleanly()
+        {
+            _allowExit = true;
+            if (_startupFrontTimer != null) _startupFrontTimer.Stop();
+            if (_flagCheckTimer != null) _flagCheckTimer.Stop();
+            if (_tapResetTimer != null) _tapResetTimer.Stop();
+            SetThreadExecutionState(ES_CONTINUOUS);
+            Close();
+        }
+
+        private static uint GetSystemIdleMs()
+        {
+            var lii = new LASTINPUTINFO();
+            lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+            if (!GetLastInputInfo(ref lii)) return 0;
+            return unchecked((uint)Environment.TickCount - lii.dwTime);
+        }
+
+        private void BringBackToFullscreen()
         {
             if (_allowExit || _hwnd == IntPtr.Zero) return;
 
@@ -587,139 +624,11 @@ namespace MawqfiDisplay
                 WindowState = WindowState.Maximized;
             }
 
+            // Briefly toggle Topmost to guarantee foreground focus, then release so Alt+Tab keeps working
             Topmost = true;
-            int cx = GetSystemMetrics(SM_CXSCREEN);
-            int cy = GetSystemMetrics(SM_CYSCREEN);
-            if (cx > 0 && cy > 0)
-            {
-                ShowWindow(_hwnd, SW_SHOW);
-                SetWindowPos(_hwnd, HWND_TOPMOST, 0, 0, cx, cy, SWP_SHOWWINDOW);
-            }
-
-            if (_unlockOverlay.Visibility == Visibility.Visible)
-                SetForegroundWindow(_hwnd);
-        }
-
-        private void OnSecretCornerTap(object sender, RoutedEventArgs e)
-        {
-            _tapCount++;
-            _tapResetTimer.Stop();
-            if (_tapCount >= 5)
-            {
-                _tapCount = 0;
-                OpenModal();
-            }
-            else
-            {
-                _tapResetTimer.Start();
-            }
-        }
-
-        private void OnPreviewKeyDown(object sender, KeyEventArgs e)
-        {
-            var mods = Keyboard.Modifiers;
-            Key key = (e.Key == Key.System) ? e.SystemKey : e.Key;
-
-            // Secret shortcut: Ctrl + Shift + Alt + X (or M)
-            if ((mods & ModifierKeys.Control) != 0 &&
-                (mods & ModifierKeys.Shift) != 0 &&
-                (mods & ModifierKeys.Alt) != 0 &&
-                (key == Key.X || key == Key.M))
-            {
-                e.Handled = true;
-                if (_unlockOverlay.Visibility == Visibility.Visible) CloseModal();
-                else OpenModal();
-                return;
-            }
-
-            if (_unlockOverlay.Visibility == Visibility.Visible)
-            {
-                ResetModalIdleTimer();
-                if (key == Key.Escape)
-                {
-                    e.Handled = true;
-                    CloseModal();
-                }
-                else if (key == Key.Enter)
-                {
-                    e.Handled = true;
-                    VerifyPinAndExit();
-                }
-                return;
-            }
-
-            // Block Alt+F4 when locked
-            if ((mods & ModifierKeys.Alt) != 0 && key == Key.F4)
-            {
-                e.Handled = true;
-            }
-        }
-
-        private void OpenModal()
-        {
-            _unlockOverlay.Visibility = Visibility.Visible;
-            Cursor = Cursors.Arrow;
-            _pinBox.Password = "";
-            _statusText.Text = "";
+            Activate();
             SetForegroundWindow(_hwnd);
-            _pinBox.Focus();
-            ResetModalIdleTimer();
-        }
-
-        private void CloseModal()
-        {
-            _modalIdleTimer.Stop();
-            _unlockOverlay.Visibility = Visibility.Collapsed;
-            Cursor = Cursors.None;
-            _pinBox.Password = "";
-            _statusText.Text = "";
-        }
-
-        private void ResetModalIdleTimer()
-        {
-            _modalIdleTimer.Stop();
-            _modalIdleTimer.Start();
-        }
-
-        private void VerifyPinAndExit()
-        {
-            string pin = (_pinBox.Password ?? "").Trim();
-            if (string.IsNullOrEmpty(pin))
-            {
-                _statusText.Text = "يرجى إدخال الرمز السري";
-                return;
-            }
-
-            string computed = ComputeSha256Hex(pin);
-            if (!string.IsNullOrEmpty(_pinHash) && computed == _pinHash)
-            {
-                _statusText.Foreground = new SolidColorBrush(Color.FromRgb(0x86, 0xEF, 0xAC));
-                _statusText.Text = "تم التحقق — جاري الخروج...";
-                try
-                {
-                    if (Directory.Exists(_installDir))
-                        File.WriteAllText(_unlockFlagPath, DateTime.UtcNow.ToString("o"), Encoding.UTF8);
-                }
-                catch { }
-                ExitCleanly();
-            }
-            else
-            {
-                _statusText.Foreground = new SolidColorBrush(Color.FromRgb(0xFC, 0xA5, 0xA5));
-                _statusText.Text = "الرمز السري غير صحيح";
-                _pinBox.Password = "";
-                _pinBox.Focus();
-            }
-        }
-
-        private void ExitCleanly()
-        {
-            _allowExit = true;
-            if (_guardTimer != null) _guardTimer.Stop();
-            if (_modalIdleTimer != null) _modalIdleTimer.Stop();
-            SetTaskbarVisible(true);
-            SetThreadExecutionState(ES_CONTINUOUS);
-            Close();
+            Topmost = false;
         }
 
         private void OnClosing(object sender, System.ComponentModel.CancelEventArgs e)
@@ -729,33 +638,7 @@ namespace MawqfiDisplay
                 e.Cancel = true;
                 return;
             }
-            SetTaskbarVisible(true);
             SetThreadExecutionState(ES_CONTINUOUS);
-        }
-
-        public static void RestoreTaskbarSafe()
-        {
-            SetTaskbarVisible(true);
-        }
-
-        private static void SetTaskbarVisible(bool visible)
-        {
-            int cmd = visible ? SW_SHOW : SW_HIDE;
-            IntPtr h1 = FindWindow("Shell_TrayWnd", null);
-            if (h1 != IntPtr.Zero) ShowWindow(h1, cmd);
-            IntPtr h2 = FindWindow("Shell_SecondaryTrayWnd", null);
-            if (h2 != IntPtr.Zero) ShowWindow(h2, cmd);
-        }
-
-        private static string ComputeSha256Hex(string input)
-        {
-            using (var sha = SHA256.Create())
-            {
-                byte[] bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(input));
-                var sb = new StringBuilder(bytes.Length * 2);
-                foreach (byte b in bytes) sb.Append(b.ToString("x2"));
-                return sb.ToString();
-            }
         }
     }
 }

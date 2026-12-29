@@ -26,7 +26,7 @@ if (-not $cfg.RepoRawBase) {
 $base = $cfg.RepoRawBase.TrimEnd('/')
 
 Write-Host '[INFO] Unlocking kiosk before update...' -ForegroundColor Cyan
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir 'scripts\unlock.ps1') -Force
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallDir 'scripts\unlock.ps1')
 
 $files = @(
     'src/MawqfiDisplay.cs',

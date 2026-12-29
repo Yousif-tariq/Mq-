@@ -19,13 +19,14 @@ $TaskName   = 'MawqfiGateDisplay'
 Write-Host '[1/4] Stopping MAWQFI Kiosk...' -ForegroundColor Cyan
 $unlockScript = Join-Path $InstallDir 'scripts\unlock.ps1'
 if (Test-Path $unlockScript) {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $unlockScript -Force
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $unlockScript
 }
 Get-Process -Name 'MawqfiDisplay' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 Write-Host '[2/4] Removing all auto-start entries (Scheduled Task, Registry, Startup)...' -ForegroundColor Cyan
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name $TaskName -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $TaskName -ErrorAction SilentlyContinue
 $lnkPath = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\StartUp\$TaskName.lnk"
 if (Test-Path $lnkPath) { Remove-Item $lnkPath -Force -ErrorAction SilentlyContinue }
 
