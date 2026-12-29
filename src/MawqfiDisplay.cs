@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -19,8 +20,14 @@ namespace MawqfiDisplay
 {
     public class App : Application
     {
+        private const string AppVersion = "1.0.0";
+        private const string RepoRawBase = "https://raw.githubusercontent.com/Yousif-tariq/Mq-/main";
         private const string DefaultInstallDir = @"C:\MawqfiDisplay";
         private const string RunValueName = "MawqfiGateDisplay";
+
+        private static volatile bool _updateTriggered = false;
+        private static Process _activeChild = null;
+        private static readonly object _childLock = new object();
 
         [STAThread]
         public static void Main(string[] args)
@@ -29,6 +36,7 @@ namespace MawqfiDisplay
             bool watchdogMode = false;
             bool hasDirArg = false;
             bool uninstallMode = false;
+            bool waitMutex = false;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -41,6 +49,8 @@ namespace MawqfiDisplay
                     watchdogMode = true;
                 else if (args[i] == "--uninstall")
                     uninstallMode = true;
+                else if (args[i] == "--wait-mutex")
+                    waitMutex = true;
             }
 
             if (uninstallMode)
@@ -60,7 +70,7 @@ namespace MawqfiDisplay
 
             if (watchdogMode)
             {
-                RunWatchdog(installDir);
+                RunWatchdog(installDir, waitMutex);
                 return;
             }
 
@@ -99,14 +109,12 @@ namespace MawqfiDisplay
             }
             catch
             {
-                // Fallback: if C:\MawqfiDisplay cannot be written, run from current folder
                 targetDir = System.IO.Path.GetDirectoryName(currentExe);
                 targetExe = currentExe;
             }
 
             string runCmd = "\"" + targetExe + "\" --watchdog --dir \"" + targetDir + "\"";
 
-            // Register auto-start for current user (works without Admin UAC)
             try
             {
                 using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
@@ -116,7 +124,6 @@ namespace MawqfiDisplay
             }
             catch { }
 
-            // Also register machine-wide if running as Admin
             try
             {
                 using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true))
@@ -126,7 +133,6 @@ namespace MawqfiDisplay
             }
             catch { }
 
-            // Remove Windows 10 artificial startup delay
             try
             {
                 using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize"))
@@ -136,7 +142,6 @@ namespace MawqfiDisplay
             }
             catch { }
 
-            // Launch installed copy in Watchdog fullscreen mode immediately
             try
             {
                 var psi = new ProcessStartInfo
@@ -191,20 +196,44 @@ namespace MawqfiDisplay
             catch { }
         }
 
-        private static void RunWatchdog(string installDir)
+        private static void RunWatchdog(string installDir, bool waitMutex)
         {
-            bool createdNew;
-            using (var mutex = new Mutex(true, @"Global\MawqfiKioskWatchdog", out createdNew))
+            // If launched during an auto-update handoff, wait briefly for previous watchdog to exit
+            Mutex mutex = null;
+            bool createdNew = false;
+            int attempts = waitMutex ? 20 : 1;
+
+            for (int i = 0; i < attempts; i++)
             {
-                if (!createdNew) return;
+                mutex = new Mutex(true, @"Global\MawqfiKioskWatchdog", out createdNew);
+                if (createdNew) break;
+                try { mutex.Dispose(); } catch { }
+                mutex = null;
+                if (waitMutex) Thread.Sleep(300);
+            }
 
+            if (!createdNew || mutex == null) return;
+
+            using (mutex)
+            {
                 string unlockFlag = System.IO.Path.Combine(installDir, "unlock.flag");
-                try { if (File.Exists(unlockFlag)) File.Delete(unlockFlag); } catch { }
-
                 string exePath = Process.GetCurrentProcess().MainModule.FileName;
+                string oldExe = exePath + ".old";
+
+                try { if (File.Exists(unlockFlag)) File.Delete(unlockFlag); } catch { }
+                try { if (File.Exists(oldExe)) File.Delete(oldExe); } catch { }
+
+                // Start silent background Auto-Updater thread (works even for offline-installed PCs
+                // as soon as internet becomes available: checks after 30s, then every 15 minutes).
+                var updaterThread = new Thread(() => AutoUpdateLoop(installDir, exePath, unlockFlag))
+                {
+                    IsBackground = true
+                };
+                updaterThread.Start();
+
                 string childArgs = "--dir \"" + installDir + "\"";
 
-                while (!File.Exists(unlockFlag))
+                while (!File.Exists(unlockFlag) && !_updateTriggered)
                 {
                     try
                     {
@@ -214,16 +243,130 @@ namespace MawqfiDisplay
                             Arguments = childArgs,
                             UseShellExecute = false
                         };
-                        using (var proc = Process.Start(psi))
+                        var proc = Process.Start(psi);
+                        lock (_childLock) { _activeChild = proc; }
+
+                        if (proc != null)
                         {
-                            if (proc != null)
-                                proc.WaitForExit();
+                            proc.WaitForExit();
+                            lock (_childLock) { _activeChild = null; }
+                            proc.Dispose();
                         }
                     }
                     catch { }
 
-                    if (File.Exists(unlockFlag)) break;
+                    if (File.Exists(unlockFlag) || _updateTriggered) break;
                     Thread.Sleep(250);
+                }
+
+                // If an update was downloaded and swapped into place, launch the new version now!
+                if (_updateTriggered)
+                {
+                    try
+                    {
+                        var psiNew = new ProcessStartInfo
+                        {
+                            FileName = exePath,
+                            Arguments = "--watchdog --wait-mutex --dir \"" + installDir + "\"",
+                            UseShellExecute = false
+                        };
+                        Process.Start(psiNew);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private static void AutoUpdateLoop(string installDir, string exePath, string unlockFlag)
+        {
+            // Initial delay: 30 seconds after boot so startup remains instant
+            Thread.Sleep(30 * 1000);
+
+            while (!File.Exists(unlockFlag) && !_updateTriggered)
+            {
+                try
+                {
+                    // Enable TLS 1.2 for GitHub HTTPS on Windows 10 (.NET 4.x)
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+
+                    string remoteVer = DownloadText(RepoRawBase + "/version.txt", 5000);
+                    if (!string.IsNullOrEmpty(remoteVer))
+                    {
+                        remoteVer = remoteVer.Trim();
+                        if (remoteVer.Length > 0 && remoteVer.Length <= 32 &&
+                            !string.Equals(remoteVer, AppVersion, StringComparison.OrdinalIgnoreCase))
+                        {
+                            byte[] newExeBytes = DownloadBytes(RepoRawBase + "/MawqfiDisplay.exe", 15000);
+
+                            // Safety check: valid Windows PE binary ('MZ') and > 10 KB
+                            if (newExeBytes != null && newExeBytes.Length > 10240 &&
+                                newExeBytes[0] == 0x4D && newExeBytes[1] == 0x5A)
+                            {
+                                string tempNew = exePath + ".new";
+                                string tempOld = exePath + ".old";
+
+                                File.WriteAllBytes(tempNew, newExeBytes);
+
+                                // Atomic rename swap (Windows allows renaming a running .exe)
+                                try { if (File.Exists(tempOld)) File.Delete(tempOld); } catch { }
+                                File.Move(exePath, tempOld);
+                                File.Move(tempNew, exePath);
+
+                                // Signal watchdog to restart with the new MawqfiDisplay.exe
+                                _updateTriggered = true;
+                                lock (_childLock)
+                                {
+                                    if (_activeChild != null && !_activeChild.HasExited)
+                                    {
+                                        try { _activeChild.Kill(); } catch { }
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Offline or GitHub unreachable: silently ignore and try again later
+                }
+
+                // Check again every 15 minutes
+                for (int i = 0; i < 15 * 60; i++)
+                {
+                    if (File.Exists(unlockFlag) || _updateTriggered) return;
+                    Thread.Sleep(1000);
+                }
+            }
+        }
+
+        private static string DownloadText(string url, int timeoutMs)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+            using (var res = (HttpWebResponse)req.GetResponse())
+            {
+                if (res.StatusCode != HttpStatusCode.OK) return null;
+                using (var sr = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
+                    return sr.ReadToEnd();
+            }
+        }
+
+        private static byte[] DownloadBytes(string url, int timeoutMs)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+            using (var res = (HttpWebResponse)req.GetResponse())
+            {
+                if (res.StatusCode != HttpStatusCode.OK) return null;
+                using (var ms = new MemoryStream())
+                {
+                    res.GetResponseStream().CopyTo(ms);
+                    return ms.ToArray();
                 }
             }
         }
